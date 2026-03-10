@@ -67,6 +67,12 @@ export class WechatAccessWebSocketClient {
   /** 当前已尝试的重连次数 */
   private reconnectAttempts = 0;
 
+  /** 最近一次连接建立的时间戳（用于判断是否为短连接抖动） */
+  private connectedAt = 0;
+
+  /** 达到稳定连接后再重置重连计数器的定时器 */
+  private stableConnectionTimer: ReturnType<typeof setTimeout> | null = null;
+
   /**
    * 已处理的消息 ID 集合（用于去重）。
    * 使用 Set 而非数组，查找时间复杂度为 O(1)。
@@ -145,6 +151,7 @@ export class WechatAccessWebSocketClient {
     this.clearHeartbeat();
     this.clearWakeupDetection();
     this.clearMsgIdCleanup();
+    this.clearStableConnectionTimer();
     this.processedMsgIds.clear();
 
     if (this.ws) {
@@ -264,7 +271,7 @@ export class WechatAccessWebSocketClient {
     this.state = "connecting";
     console.error(`${this.logPrefix} 连接配置: url=${this.config.url}, token=${this.config.token.substring(0, 6) + '...'}, guid=${this.config.guid}, userId=${this.config.userId}`);
     const wsUrl = this.buildConnectionUrl();
-    console.error(`${this.logPrefix} 正在连接: ${wsUrl}`);
+    console.error(`${this.logPrefix} 正在连接: ${this.redactWsUrl(wsUrl)}`);
 
     try {
       // new WebSocket(url) 立即返回，不会阻塞
@@ -348,7 +355,8 @@ export class WechatAccessWebSocketClient {
   private handleOpen = (): void => {
     console.log(`${this.logPrefix} 连接成功`);
     this.state = "connected";
-    this.reconnectAttempts = 0;
+    this.connectedAt = Date.now();
+    this.scheduleStableConnectionReset();
     this.lastPongTime = Date.now();
     this.startHeartbeat();
     this.startWakeupDetection();
@@ -431,6 +439,16 @@ export class WechatAccessWebSocketClient {
     console.log(`${this.logPrefix} 连接关闭: ${reasonStr}`);
     this.clearHeartbeat();
     this.clearWakeupDetection();
+    this.clearStableConnectionTimer();
+
+    // 连接建立后很快断开，通常是鉴权/网络抖动导致；不应立即重置重连退避
+    if (this.connectedAt > 0) {
+      const aliveMs = Date.now() - this.connectedAt;
+      this.connectedAt = 0;
+      if (aliveMs < 10_000) {
+        console.warn(`${this.logPrefix} 连接仅维持 ${aliveMs}ms 后断开，保留重连退避计数`);
+      }
+    }
     this.ws = null;
 
     // 仅在非主动关闭的情况下尝试重连
@@ -538,6 +556,42 @@ export class WechatAccessWebSocketClient {
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
+    }
+  };
+
+  /**
+   * 连接稳定后再重置重连计数，避免“连上即断”时每次都回到第 1 次重连。
+   */
+  private scheduleStableConnectionReset = (): void => {
+    this.clearStableConnectionTimer();
+    this.stableConnectionTimer = setTimeout(() => {
+      this.stableConnectionTimer = null;
+      this.reconnectAttempts = 0;
+      console.log(`${this.logPrefix} 连接稳定，重连计数已重置`);
+    }, 10_000);
+  };
+
+  private clearStableConnectionTimer = (): void => {
+    if (this.stableConnectionTimer) {
+      clearTimeout(this.stableConnectionTimer);
+      this.stableConnectionTimer = null;
+    }
+  };
+
+  /** 输出日志时脱敏 token，避免完整凭据泄露 */
+  private redactWsUrl = (rawUrl: string): string => {
+    try {
+      const url = new URL(rawUrl);
+      if (url.searchParams.has("token")) {
+        const token = url.searchParams.get("token") ?? "";
+        const masked = token.length > 8
+          ? `${token.substring(0, 4)}...${token.substring(token.length - 4)}`
+          : "***";
+        url.searchParams.set("token", masked);
+      }
+      return url.toString();
+    } catch {
+      return rawUrl;
     }
   };
 
